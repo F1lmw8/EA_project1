@@ -1,0 +1,340 @@
+//+------------------------------------------------------------------+
+//|  PatternATR_EA_XAU - Pattern-based ATR Risk EA (MT5)             |
+//|  Author: Film                                                    |
+//|  Project: Mini Project - Trading EA for XAUUSD                   |
+//|                                                                  |
+//|  Description:                                                    |
+//|  This EA automatically executes trades based on 3 candlestick    |
+//|  reversal patterns, combined with ATR-based Stop Loss and Take   |
+//|  Profit for volatility filtering and risk management.            |
+//|                                                                  |
+//|  ✔ Supported patterns:                                           |
+//|      1. Bullish Engulfing                                        |
+//|      2. Bearish Engulfing                                        |
+//|      3. Pin Bar (Bull & Bear version)                            |
+//|                                                                  |
+//|  ✔ Optimized for XAUUSD (Gold):                                  |
+//|      - Spread filter (wide spreads common on gold)               |
+//|      - Minimum ATR filter (avoid low volatility traps)           |
+//|      - SL buffer scaled by ATR (avoid wick fake-outs)            |
+//|      - Risk-based position sizing                                |
+//|      - One position at a time (reduced exposure)                 |
+//|                                                                  |
+//|  ✔ Ready to Backtest & Optimize with Strategy Tester (MT5)       |
+//+------------------------------------------------------------------+
+#property strict
+#property version   "1.30"
+#include <Trade/Trade.mqh>
+
+// =========================== Inputs ===============================//
+// Recommended TF for XAUUSD: H1 (balanced signal quality)
+input ENUM_TIMEFRAMES InpTF = PERIOD_H1;
+
+// Risk Management
+input double RiskPercent = 0.7;      // % of balance risked per trade (Gold is volatile)
+input double RR          = 1.8;      // Risk:Reward (TP = RR * SL distance)
+
+// ATR Filters
+input int    ATR_Period       = 14;
+input double ExtraSLBufferATR = 0.35; // Extra SL buffer * ATR (noise protection)
+input bool   EnableTrailing   = true;
+input double TrailATRmult     = 1.00; // ATR multiplier for trailing
+
+// XAUUSD-specific Filters
+input double MaxSpreadPoints = 120;   // Max allowed spread (≈ $1.20 if 1pt = $0.01)
+input double MinRiskPoints   = 20;    // Min SL distance (avoid micro scalping)
+input double MinATRPoints    = 150;   // ATR must be high enough to trade
+
+// Pattern Toggle
+input bool Allow_BullishEngulfing = true;
+input bool Allow_BearishEngulfing = true;
+input bool Allow_PinBar           = true;
+
+// Trading Safety
+input bool OnePositionPerSymbol = true; // Prevent over-exposure on same symbol
+input long Magic                = 20251004;
+
+// ========================== Variables =============================//
+CTrade   trade;          // Order execution helper
+MqlRates rates[];        // Price data buffer
+double   atr[];          // ATR values buffer
+datetime last_bar_time = 0;
+int      atr_handle = INVALID_HANDLE; // ATR indicator handle
+
+// ======================= Utility Functions ========================//
+// Detect if a NEW finished bar appeared on selected TF
+bool IsNewBar()
+{
+   if(CopyRates(_Symbol, InpTF, 0, 3, rates) < 3) return false;
+   ArraySetAsSeries(rates, true);
+   if(rates[0].time != last_bar_time)
+   {
+      last_bar_time = rates[0].time;
+      return true;
+   }
+   return false;
+}
+
+// Refresh OHLC and ATR buffers
+bool RefreshData()
+{
+   const int need = 300;
+   ArraySetAsSeries(rates, true);
+   ArraySetAsSeries(atr,   true);
+   if(CopyRates(_Symbol, InpTF, 0, need, rates) <= 0) return false;
+   if(CopyBuffer(atr_handle, 0, 0, need, atr) <= 1) return false;
+   return true;
+}
+
+double PointValue(){ double p; SymbolInfoDouble(_Symbol,SYMBOL_POINT,p); return p; }
+double Norm(double price){ return NormalizeDouble(price, (int)SymbolInfoInteger(_Symbol,SYMBOL_DIGITS)); }
+
+// Spread filter — avoid trading during volatile spread spikes (very common on gold)
+bool SpreadOK()
+{
+   if(MaxSpreadPoints <= 0) return true;
+   double bid, ask; 
+   SymbolInfoDouble(_Symbol, SYMBOL_BID, bid);
+   SymbolInfoDouble(_Symbol, SYMBOL_ASK, ask);
+   double spr_points = (ask - bid) / PointValue();
+   return (spr_points <= MaxSpreadPoints);
+}
+
+// Do not open more than 1 trade per symbol (risk safety)
+bool HaveOpenPositionThisSymbol()
+{
+   if(!OnePositionPerSymbol) return false;
+   for(int i=PositionsTotal()-1;i>=0;i--)
+   {
+      ulong t = PositionGetTicket(i);
+      if(!PositionSelectByTicket(t)) continue;
+      if(PositionGetString(POSITION_SYMBOL)==_Symbol &&
+         (long)PositionGetInteger(POSITION_MAGIC)==Magic)
+         return true;
+   }
+   return false;
+}
+
+// =================== Candlestick Pattern Logic ====================//
+// We always check on bar[1] (closed) and bar[2] (previous)
+
+// Bullish reversal → BUY
+bool IsBullishEngulfing(int i=1)
+{
+   double o1=rates[i].open, c1=rates[i].close;
+   double o2=rates[i+1].open, c2=rates[i+1].close;
+   return (c2<o2 && c1>o1 && o1<=c2 && c1>=o2);
+}
+
+// Bearish reversal → SELL
+bool IsBearishEngulfing(int i=1)
+{
+   double o1=rates[i].open, c1=rates[i].close;
+   double o2=rates[i+1].open, c2=rates[i+1].close;
+   return (c2>o2 && c1<o1 && o1>=c2 && c1<=o2);
+}
+
+// Bullish Pin Bar: long lower wick → possible bounce
+bool IsPinBarBull(int i=1)
+{
+   double H=rates[i].high, L=rates[i].low;
+   double O=rates[i].open, C=rates[i].close;
+   double body=fabs(C-O), range=H-L;
+   if(range <= 0) return false;
+   double lowerWick = MathMin(O,C) - L;
+   bool longLower  = (lowerWick >= 2.0*body);
+   bool bodyOnTop  = ((MathMax(O,C) - L) > 0.6*range);
+   return (longLower && bodyOnTop);
+}
+
+// Bearish Pin Bar: long upper wick → possible rejection
+bool IsPinBarBear(int i=1)
+{
+   double H=rates[i].high, L=rates[i].low;
+   double O=rates[i].open, C=rates[i].close;
+   double body=fabs(C-O), range=H-L;
+   if(range <= 0) return false;
+   double upperWick = H - MathMax(O,C);
+   bool longUpper  = (upperWick >= 2.0*body);
+   bool bodyBottom = ((H - MathMin(O,C)) > 0.6*range);
+   return (longUpper && bodyBottom);
+}
+
+// =============== Position Sizing by %Risk (Gold-specific) ==========//
+double LotsByRisk(double entry, double sl)
+{
+   double balance = AccountInfoDouble(ACCOUNT_BALANCE);
+   double riskMoney = balance * RiskPercent / 100.0;
+   double pt = PointValue();
+
+   double tick_value, tick_size;
+   SymbolInfoDouble(_Symbol,SYMBOL_TRADE_TICK_VALUE,tick_value);
+   SymbolInfoDouble(_Symbol,SYMBOL_TRADE_TICK_SIZE,tick_size);
+
+   double stop_points = MathMax(MinRiskPoints, fabs(entry-sl)/pt);
+   double money_per_point = tick_value * (pt/tick_size);
+
+   double lots = riskMoney / (stop_points * money_per_point);
+
+   double minLot,maxLot,step;
+   SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MIN,minLot);
+   SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_MAX,maxLot);
+   SymbolInfoDouble(_Symbol,SYMBOL_VOLUME_STEP,step);
+
+   if(step>0) lots=MathFloor(lots/step)*step;
+   return MathMax(minLot, MathMin(maxLot,lots));
+}
+
+// =============== Trade Execution Wrapper ==========================//
+bool OpenBuy(string reason,double sl,double tp)
+{
+   trade.SetExpertMagicNumber(Magic);
+   double ask; SymbolInfoDouble(_Symbol,SYMBOL_ASK,ask);
+   double vol=LotsByRisk(ask,sl); if(vol<=0) return false;
+   return trade.Buy(vol,NULL,ask,sl,tp,reason);
+}
+bool OpenSell(string reason,double sl,double tp)
+{
+   trade.SetExpertMagicNumber(Magic);
+   double bid; SymbolInfoDouble(_Symbol,SYMBOL_BID,bid);
+   double vol=LotsByRisk(bid,sl); if(vol<=0) return false;
+   return trade.Sell(vol,NULL,bid,sl,tp,reason);
+}
+
+// =============== ATR-based Trailing Stop ==========================//
+// Makes SL follow price only in the favorable direction
+void DoTrailing()
+{
+   if(!EnableTrailing) return;
+   if(ArraySize(atr)<2) return;
+
+   double a = atr[1];
+   for(int i=PositionsTotal()-1;i>=0;--i)
+   {
+      ulong t = PositionGetTicket(i);
+      if(!PositionSelectByTicket(t)) continue;
+      if(PositionGetString(POSITION_SYMBOL)!=_Symbol ||
+         (long)PositionGetInteger(POSITION_MAGIC)!=Magic) continue;
+
+      long type=(long)PositionGetInteger(POSITION_TYPE);
+      double sl=PositionGetDouble(POSITION_SL);
+      double tp=PositionGetDouble(POSITION_TP);
+
+      if(CopyRates(_Symbol, InpTF, 0, 3, rates) < 2) continue;
+      ArraySetAsSeries(rates,true);
+
+      double bid,ask;
+      SymbolInfoDouble(_Symbol,SYMBOL_BID,bid);
+      SymbolInfoDouble(_Symbol,SYMBOL_ASK,ask);
+
+      if(type == POSITION_TYPE_BUY)
+      {
+         double newSL = rates[1].low - a*TrailATRmult;
+         if((sl<=0 || newSL>sl) && newSL<bid)
+            trade.PositionModify(_Symbol,Norm(newSL),tp);
+      }
+      else if(type == POSITION_TYPE_SELL)
+      {
+         double newSL = rates[1].high + a*TrailATRmult;
+         if((sl<=0 || newSL<sl) && newSL>ask)
+            trade.PositionModify(_Symbol,Norm(newSL),tp);
+      }
+   }
+}
+
+// =============== Core Signal & Trading Logic ======================//
+void CheckAndTradeOnNewBar()
+{
+   if(!RefreshData()) return;
+
+   // Gold Safety Filters
+   if(!SpreadOK()) return;
+   double pt=PointValue();
+   double a = atr[1];
+   if((a/pt) < MinATRPoints) return; // only trade when gold is active
+
+   if(HaveOpenPositionThisSymbol()) return; // avoid over-exposure
+
+   const int i=1; // just-closed bar
+
+   // ✅ BUY: Bullish Engulfing
+   if(Allow_BullishEngulfing && IsBullishEngulfing(i))
+   {
+      double entry=rates[0].open;
+      double sl = MathMin(rates[i].low,rates[i+1].low) - a*ExtraSLBufferATR;
+      double risk = entry-sl;
+      if(risk > pt*MinRiskPoints)
+         OpenBuy("BullishEngulfing",Norm(sl),Norm(entry + RR*risk));
+      return;
+   }
+
+   // ✅ SELL: Bearish Engulfing
+   if(Allow_BearishEngulfing && IsBearishEngulfing(i))
+   {
+      double entry=rates[0].open;
+      double sl = MathMax(rates[i].high,rates[i+1].high) + a*ExtraSLBufferATR;
+      double risk = sl-entry;
+      if(risk > pt*MinRiskPoints)
+         OpenSell("BearishEngulfing",Norm(sl),Norm(entry - RR*risk));
+      return;
+   }
+
+   // ✅ Pin Bars
+   if(Allow_PinBar)
+   {
+      if(IsPinBarBull(i)) // BUY
+      {
+         double entry=rates[0].open;
+         double sl=rates[i].low - a*ExtraSLBufferATR;
+         double risk=entry-sl;
+         if(risk>pt*MinRiskPoints)
+            OpenBuy("PinBarBull",Norm(sl),Norm(entry + RR*risk));
+         return;
+      }
+      if(IsPinBarBear(i)) // SELL
+      {
+         double entry=rates[0].open;
+         double sl=rates[i].high + a*ExtraSLBufferATR;
+         double risk=sl-entry;
+         if(risk>pt*MinRiskPoints)
+            OpenSell("PinBarBear",Norm(sl),Norm(entry - RR*risk));
+         return;
+      }
+   }
+}
+
+// ============================== Hooks =============================//
+int OnInit()
+{
+   atr_handle = iATR(_Symbol, InpTF, ATR_Period);
+   if(atr_handle==INVALID_HANDLE)
+   {
+      Print("ATR init failed. Error=",_LastError);
+      return(INIT_FAILED);
+   }
+   trade.SetExpertMagicNumber(Magic);
+   RefreshData();
+   Print("📌 EA Loaded: PatternATR_EA_XAU on ",_Symbol,
+         " | TF=", EnumToString(InpTF));
+   return(INIT_SUCCEEDED);
+}
+
+void OnDeinit(const int reason)
+{
+   if(atr_handle!=INVALID_HANDLE)
+      IndicatorRelease(atr_handle);
+}
+
+void OnTick()
+{
+   if(IsNewBar())
+      CheckAndTradeOnNewBar();
+
+   DoTrailing();
+}
+
+// Return score for optimization (Strategy Tester)
+double OnTester()
+{
+   return (double)TesterStatistics(STAT_PROFIT);
+}
